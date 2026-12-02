@@ -424,6 +424,12 @@ describe('Игровой движок', () => {
     expect(first?.type).toBe('proposeTrade');
     g.dispatch(1, first!);
     g.dispatch(0, { type: 'rejectTrade' });
+    // Сразу после отказа бот не надоедает тем же предложением…
+    s.phase = 'roll';
+    s.tradesThisTurn = 0;
+    expect(botDecide(g, 1)?.type).not.toBe('proposeTrade');
+    // …а через 6 ходов предлагает снова — и уже дороже.
+    s.turnNumber += 6;
     const second = botDecide(g, 1);
     expect(second?.type).toBe('proposeTrade');
     if (first?.type === 'proposeTrade' && second?.type === 'proposeTrade') {

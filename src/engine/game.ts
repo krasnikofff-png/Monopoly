@@ -995,7 +995,7 @@ export class Game {
     }
     this.validateTrade(o);
     // Прежний вариант не устроил — запоминаем, как отказ.
-    (s.rejectedOffers ??= {})[dealKey(cur)] = { giveCells: [...cur.giveCells], giveMoney: cur.giveMoney, getMoney: cur.getMoney };
+    (s.rejectedOffers ??= {})[dealKey(cur)] = { giveCells: [...cur.giveCells], giveMoney: cur.giveMoney, getMoney: cur.getMoney, turn: s.turnNumber };
     s.tradePrev = cur;
     s.trade = { ...o, giveCells: [...o.giveCells], getCells: [...o.getCells] };
     s.tradeRound = (s.tradeRound ?? 0) + 1;
@@ -1018,7 +1018,7 @@ export class Game {
     }
     if (!accept) {
       // Запоминаем отказ: эту сделку можно будет предложить только на лучших условиях.
-      (s.rejectedOffers ??= {})[dealKey(o)] = { giveCells: [...o.giveCells], giveMoney: o.giveMoney, getMoney: o.getMoney };
+      (s.rejectedOffers ??= {})[dealKey(o)] = { giveCells: [...o.giveCells], giveMoney: o.giveMoney, getMoney: o.getMoney, turn: s.turnNumber };
     }
     this.emit({ kind: 'trade', offer: o, accepted: accept });
     this.log(`${this.player(o.to).name} ${accept ? 'принимает' : 'отклоняет'} обмен.`);

@@ -1,4 +1,4 @@
-import { BOARD, JAIL_FINE, groupCells } from '../data/board';
+import { BOARD, JAIL_FINE, groupCells, isOwnable } from '../data/board';
 import { Game, MAX_COUNTERS } from './game';
 import { GROUP_TRAFFIC, getPersona, type Persona } from './personas';
 import type { Action, ColorGroup, TradeOffer } from './types';
@@ -57,6 +57,22 @@ function applyTrade(owners: Owners, o: TradeOffer): Owners {
   return after;
 }
 
+/**
+ * Затянувшаяся партия: после 100-го хода боты понемногу становятся сговорчивее (до 60% прежней
+ * несговорчивости к 200-му ходу) — иначе жёсткие боты могут вечно не отдавать друг другу монополии.
+ */
+function lateFactor(game: Game): number {
+  return Math.max(0.6, 1 - Math.max(0, game.state.turnNumber - 100) / 250);
+}
+
+/** Недавно (за последние 6 ходов) эти двое уже пытались договориться и не смогли. */
+function recentlyFailed(game: Game, a: number, b: number): boolean {
+  const now = game.state.turnNumber;
+  return Object.entries(game.state.rejectedOffers ?? {}).some(
+    ([key, r]) => (key.startsWith(`${a}>${b}|`) || key.startsWith(`${b}>${a}|`)) && r.turn !== undefined && now - r.turn < 6,
+  );
+}
+
 /** Чистая выгода от обмена для игрока pid (участника сделки) — по меркам его характера. */
 export function tradeGain(game: Game, pid: number, o: TradeOffer, ps: Persona = personaOf(game, pid)): number {
   const owners = game.state.cells.map((c) => c.owner);
@@ -65,13 +81,13 @@ export function tradeGain(game: Game, pid: number, o: TradeOffer, ps: Persona = 
   const money = pid === o.from ? o.getMoney - o.giveMoney : o.giveMoney - o.getMoney;
   const mine = holdingsValue(game, pid, after, ps) - holdingsValue(game, pid, owners, ps) + money;
   const theirMonopolies = monopolyBonus(other, after, ps) - monopolyBonus(other, owners, ps);
-  return mine - theirMonopolies * ps.theirWeight;
+  return mine - theirMonopolies * ps.theirWeight * lateFactor(game);
 }
 
 export function botAcceptsTrade(game: Game, pid: number, o: TradeOffer): boolean {
   const ps = personaOf(game, pid);
   const mood = ps.noise ? (chance(game, pid, 11) * 2 - 1) * ps.noise * 2000 : 0;
-  return tradeGain(game, pid, o, ps) > ps.acceptMargin + mood;
+  return tradeGain(game, pid, o, ps) > ps.acceptMargin * lateFactor(game) + mood;
 }
 
 /**
@@ -85,7 +101,7 @@ function counterOffer(game: Game, pid: number, o: TradeOffer): Action | null {
   if (!ps.haggle || round >= MAX_COUNTERS) return null;
   const gain = tradeGain(game, pid, o, ps);
   const cushion = ps.haggle * 0.6 ** Math.floor(round / 2) * (ps.noise ? 0.5 + chance(game, pid, 21 + round) : 1);
-  const need = Math.ceil((ps.acceptMargin + cushion - gain) / 100) * 100;
+  const need = Math.ceil((ps.acceptMargin * lateFactor(game) + cushion - gain) / 100) * 100;
   if (need <= 0) return null;
   // Сколько денег бот получает в итоге (отрицательное — платит сам).
   let net = o.giveMoney - o.getMoney + need;
@@ -101,7 +117,7 @@ function counterOffer(game: Game, pid: number, o: TradeOffer): Action | null {
   };
   // Даже с доплатой сделка не нужна — тогда просто отказ.
   const mirrored: TradeOffer = { from: o.from, to: pid, giveCells: offer.getCells, getCells: offer.giveCells, giveMoney: offer.getMoney, getMoney: offer.giveMoney };
-  if (tradeGain(game, pid, mirrored, ps) <= ps.acceptMargin) return null;
+  if (tradeGain(game, pid, mirrored, ps) <= ps.acceptMargin * lateFactor(game)) return null;
   const { from: _from, ...rest } = offer;
   const action: Action = { type: 'counterTrade', offer: rest };
   return game.can(pid, action) ? action : null;
@@ -132,6 +148,8 @@ function findTrade(game: Game, pid: number, ps: Persona): Action | null {
     if (owners.size !== 1 || owners.has(null)) continue;
     const partner = [...owners][0]!;
     if (game.player(partner).bankrupt) continue;
+    // Только что не договорились — не надоедаем тем же предложением каждый ход.
+    if (recentlyFailed(game, pid, partner)) continue;
 
     // Что из моего поможет партнёру собрать его группу?
     const sweeteners: number[] = [];
@@ -196,31 +214,92 @@ function buildValue(game: Game, id: number, ps: Persona): number {
   return (gain / cell.houseCost!) * (ps.landingAware ? GROUP_TRAFFIC[cell.group!] : 1);
 }
 
+/** Самая дорогая чужая аренда на клетках, куда можно попасть следующим броском (2–12 шагов). */
+function danger(game: Game, pid: number): number {
+  const s = game.state;
+  const pos = game.player(pid).position;
+  let worst = 0;
+  for (let d = 2; d <= 12; d++) {
+    const id = (pos + d) % 40;
+    const c = s.cells[id];
+    if (!isOwnable(BOARD[id]) || c.owner === null || c.owner === pid || c.mortgaged) continue;
+    worst = Math.max(worst, game.rentFor(id, d));
+  }
+  return worst;
+}
+
+/** Сколько держать про запас: у опытного бота — по ситуации на поле, у остальных — по характеру. */
+function reserveFor(game: Game, pid: number, ps: Persona, base: number): number {
+  if (!ps.smart) return base;
+  return Math.round(Math.max(base * 0.4, Math.min(danger(game, pid) * 1.1, base * 3)));
+}
+
+/** Улицы, которые бот может заложить без вреда: не из его монополий и не из групп, где он почти собрал. */
+function junkCells(game: Game, pid: number): number[] {
+  const s = game.state;
+  return game
+    .ownedBy(pid)
+    .filter((id) => {
+      if (s.cells[id].mortgaged) return false;
+      const g = BOARD[id].group;
+      if (!g) return BOARD[id].type === 'utility'; // службы приносят мало — их не жалко
+      const ids = groupCells(g);
+      if (ids.some((x) => s.cells[x].houses > 0)) return false;
+      const mine = ids.filter((x) => s.cells[x].owner === pid).length;
+      return mine < ids.length - 1; // одна-две улицы из группы, где до монополии далеко
+    })
+    .sort((a, b) => BOARD[a].price! - BOARD[b].price!);
+}
+
 function tryManage(game: Game, playerId: number, ps: Persona): Action | null {
   const s = game.state;
   const p = game.player(playerId);
   const trade = findTrade(game, playerId, ps);
   if (trade) return trade;
-  // Выкупаем заложенное, если денег много.
-  for (const id of game.ownedBy(playerId)) {
-    if (s.cells[id].mortgaged && p.money - Game.unmortgageCost(BOARD[id]) > ps.unmortgageReserve) {
-      const a: Action = { type: 'unmortgage', cell: id };
-      if (game.can(playerId, a)) return a;
-    }
-  }
+  const reserve = reserveFor(game, playerId, ps, ps.buildReserve);
   const streets = game.ownedBy(playerId).filter((id) => BOARD[id].type === 'property');
   if (ps.buildOrder === 'expensive') streets.sort((a, b) => BOARD[b].price! - BOARD[a].price!);
   else if (ps.buildOrder === 'cheap') streets.sort((a, b) => BOARD[a].price! - BOARD[b].price!);
   else streets.sort((a, b) => buildValue(game, b, ps) - buildValue(game, a, ps));
+  // Опытный: сперва доводит все монополии до трёх домов — там самый большой прирост аренды.
+  if (ps.smart) streets.sort((a, b) => Number(s.cells[a].houses >= 3) - Number(s.cells[b].houses >= 3));
+  const canBuildSomewhere = streets.some((id) => s.cells[id].houses < Math.min(3, ps.maxHouses) && game.ownsGroup(playerId, BOARD[id].group!));
+  // Выкупаем заложенное, если денег много (опытный — только когда строить пока нечего).
+  if (!(ps.smart && canBuildSomewhere)) {
+    for (const id of game.ownedBy(playerId)) {
+      if (s.cells[id].mortgaged && p.money - Game.unmortgageCost(BOARD[id]) > ps.unmortgageReserve) {
+        const a: Action = { type: 'unmortgage', cell: id };
+        if (game.can(playerId, a)) return a;
+      }
+    }
+  }
   for (const id of streets) {
     const h = s.cells[id].houses;
     if (h >= ps.maxHouses) continue;
-    if (p.money - BOARD[id].houseCost! < ps.buildReserve) continue;
+    if (p.money - BOARD[id].houseCost! < reserve) continue;
     // Придерживает дома: пока в банке их мало, отели не ставит — пусть соперникам не достанется.
     if (ps.hoard && h === 4 && !s.rules?.unlimitedHouses && s.housesLeft <= 12) continue;
     if (ps.noise && chance(game, playerId, 100 + id) < ps.noise / 2) continue;
     const a: Action = { type: 'build', cell: id };
     if (game.can(playerId, a)) return a;
+  }
+  // Опытный: не хватает на дом в монополии — закладывает ненужную улицу.
+  if (ps.smart) {
+    const target = streets.find((id) => {
+      const h = s.cells[id].houses;
+      if (h >= Math.min(3, ps.maxHouses) || !game.ownsGroup(playerId, BOARD[id].group!)) return false;
+      if (groupCells(BOARD[id].group!).some((x) => s.cells[x].mortgaged)) return false;
+      return Math.min(...groupCells(BOARD[id].group!).map((x) => s.cells[x].houses)) === h; // строить можно здесь
+    });
+    if (target !== undefined && p.money - BOARD[target].houseCost! < reserve) {
+      const need = BOARD[target].houseCost! + reserve - p.money;
+      const junk = junkCells(game, playerId);
+      const total = junk.reduce((n, id) => n + BOARD[id].price! / 2, 0);
+      if (junk.length && total >= need) {
+        const a: Action = { type: 'mortgage', cell: junk[0] };
+        if (game.can(playerId, a)) return a;
+      }
+    }
   }
   return null;
 }
@@ -294,7 +373,7 @@ export function botDecide(game: Game, playerId: number): Action | null {
       const key = completesSet(game, playerId, cell.id) || (ps.theirWeight > 0 && blocksOpponent(game, playerId, cell.id));
       // Знаток бережёт меньший запас ради «ходовых» улиц.
       const traffic = ps.landingAware && cell.group ? GROUP_TRAFFIC[cell.group] : 1;
-      const comfy = p.money - price >= ps.reserve / (traffic * traffic);
+      const comfy = p.money - price >= reserveFor(game, playerId, ps, ps.reserve) / (traffic * traffic);
       let want: boolean;
       if (ps.buy === 'all') want = true;
       else if (ps.buy === 'smart') want = comfy || key;
@@ -311,7 +390,8 @@ export function botDecide(game: Game, playerId: number): Action | null {
           : ps.auction[0];
       if (ps.landingAware && cell.group) factor *= GROUP_TRAFFIC[cell.group];
       if (ps.noise) factor *= 1 + (chance(game, playerId, 3 + a.cell) * 2 - 1) * ps.noise;
-      const limit = Math.min(Math.floor(cell.price! * factor), p.money - Math.min(500, ps.reserve));
+      const keep = ps.smart ? Math.min(reserveFor(game, playerId, ps, ps.reserve), 3000) : Math.min(500, ps.reserve);
+      const limit = Math.min(Math.floor(cell.price! * factor), p.money - keep);
       const step = Math.max(10, Math.round(cell.price! / 200) * 10);
       const next = a.bid + step;
       return next <= limit ? { type: 'bid', amount: next } : { type: 'pass' };

@@ -206,7 +206,7 @@ export interface GameState {
   tradeResume: Phase | null;
   tradesThisTurn: number;
   /** Отклонённые предложения: ключ — кто, кому и за какие улицы; значение — лучшие отклонённые условия. */
-  rejectedOffers?: Record<string, { giveCells: number[]; giveMoney: number; getMoney: number }>;
+  rejectedOffers?: Record<string, { giveCells: number[]; giveMoney: number; getMoney: number; turn?: number }>;
   housesLeft: number;
   hotelsLeft: number;
   winner: number | null;
