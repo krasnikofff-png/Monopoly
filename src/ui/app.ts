@@ -288,6 +288,7 @@ export class App {
   constructor(
     root: HTMLElement,
     resume?: { state?: GameState; gameId?: string; rev?: number; undo?: { state: GameState; player: number } } | null,
+    private onHub: (() => void) | null = null,
   ) {
     this.root = root;
     installIcons();
@@ -433,6 +434,7 @@ export class App {
     const humans = rows.filter((r) => !r.isBot).length;
     this.root.innerHTML = `
       <div class="menu">
+        ${this.onHub ? '<button class="hub-back" data-act="hub">← Все игры</button>' : ''}
         <div class="logo"><span>МОСКВА</span><b>МАГНАТ</b></div>
         ${this.gamesHtml()}
         <div class="menu-card">
@@ -1121,6 +1123,10 @@ export class App {
         this.gameId = null;
         this.startNew();
         return;
+      case 'hub':
+        this.store.flush();
+        this.store.forgetLast();
+        return this.onHub?.();
       case 'pickPersona':
         this.modal = `persona:${cell}`;
         return this.renderMenu();

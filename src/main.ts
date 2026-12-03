@@ -1,6 +1,9 @@
 import './ui/fonts.css';
 import './ui/styles.css';
+import './freedom/freedom.css';
 import { App } from './ui/app';
+import { FsApp } from './freedom/ui';
+import { type AppId, rememberApp, renderHub, savedApp } from './hub';
 import type { GameState } from './engine/types';
 
 // При обновлении опубликованной страницы claude.ai передаёт новой версии снимок
@@ -41,13 +44,50 @@ window.addEventListener('error', (e) => {
   showCrash(e.error);
 });
 
-function start(data: Snapshot = {}): void {
-  const app = new App(document.getElementById('app')!, data ?? null);
+/** Вернуться к выбору игры: перезагрузка, чтобы игры не мешали друг другу (таймеры, клавиши). */
+function toHub(): void {
+  rememberApp('hub');
+  location.reload();
+}
+
+/** Каждая игра — в своём свежем контейнере. */
+function mount(): HTMLElement {
+  const host = document.getElementById('app')!;
+  host.innerHTML = '';
+  const el = document.createElement('div');
+  el.className = 'app-root';
+  host.appendChild(el);
+  return el;
+}
+
+function launch(app: AppId, data: Snapshot = {}): void {
+  rememberApp(app);
+  if (app === 'freedom') {
+    new FsApp(mount(), toHub);
+    return;
+  }
+  const game = new App(mount(), data ?? null, toHub);
   try {
-    hot?.snapshot?.(() => app.snapshot());
+    hot?.snapshot?.(() => game.snapshot());
   } catch {
     /* механизм обновления недоступен */
   }
+}
+
+function start(data: Snapshot = {}): void {
+  // Партия Монополии из снимка (обновление страницы на claude.ai) — сразу в неё.
+  if (data?.state) return launch('monopoly', data);
+  const app = savedApp();
+  if (app === 'monopoly' || app === 'freedom') return launch(app, data);
+  // Первый запуск после появления «Игротеки»: незаконченная Монополия открывается сразу, как раньше.
+  if (app === null) {
+    try {
+      if (localStorage.getItem('mm-last-open')) return launch('monopoly', data);
+    } catch {
+      /* ignore */
+    }
+  }
+  renderHub(mount(), (a) => launch(a));
 }
 
 if (hot?.ready) hot.ready(start);
